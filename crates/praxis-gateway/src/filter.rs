@@ -47,7 +47,7 @@ use crate::{
     operators,
     runs::{
         Admission, Limits, MAX_UNPROVEN_RUNS, Quota, Refusal, RegisterError, RunKey, RunName, Runs,
-        TOKEN_PREFIX, Tokens, Usage,
+        SpendRefusal, TOKEN_PREFIX, Tokens, Usage,
     },
     usage::{BrokerUsage, Payer, Provider},
 };
@@ -108,6 +108,12 @@ const DEFAULT_MAX_SECS: u64 = 6 * 3600;
 const DEFAULT_CONCURRENCY: usize = 4;
 /// The longest a run may last; also keeps deadlines far from overflowing.
 const MAX_SECS: u64 = 30 * 24 * 3600;
+/// The largest spend cap a run may have, far above any one run's, so that a
+/// slip of a few zeros fails to load rather than lifting the cap.
+const MAX_SPEND_CAP_USD: f64 = 10_000.0;
+/// Prompt tokens a provider may add to a request's own, such as Anthropic's
+/// system prompt for tool use, for the most a request can cost.
+pub(crate) const ADDED_PROMPT_TOKENS: u64 = 1024;
 /// The longest interval between reads of the operator tokens file, so that
 /// a revocation is not left waiting for hours by a typo.
 const MAX_RELOAD_SECS: u64 = 3600;
@@ -258,6 +264,8 @@ struct PolicyFile {
     max_secs: u64,
     #[serde(default = "default_concurrency")]
     concurrency: usize,
+    /// What each run may spend at list price, in USD. Off unless present.
+    spend_cap_usd: Option<f64>,
     /// Also register runs that prove nothing. Off unless present.
     unproven: Option<UnprovenConfig>,
 }
@@ -742,9 +750,24 @@ impl Registrar {
         if file.max_secs > MAX_SECS {
             return Err(path_error(&format!("max_secs may be at most {MAX_SECS}")));
         }
+        let spend_cap = file
+            .spend_cap_usd
+            .map(|usd| {
+                // In millionths of a USD; NaN fails the comparison.
+                let micros = (usd * 1e6).round();
+                if micros >= 1.0 && usd <= MAX_SPEND_CAP_USD {
+                    Ok(micros as u64)
+                } else {
+                    Err(path_error(&format!(
+                        "spend_cap_usd must be from 0.000001 to {MAX_SPEND_CAP_USD}"
+                    )))
+                }
+            })
+            .transpose()?;
         let limits = Limits {
             ttl: Duration::from_secs(file.max_secs),
             concurrency: file.concurrency,
+            spend_cap,
         };
         let unproven = file
             .unproven
@@ -816,6 +839,89 @@ fn json_with(status: u16, value: &impl serde::Serialize, mut headers: HeaderMap)
             .with_headers(headers)
             .with_body(body),
     ))
+}
+
+/// What bounds a request's cost: the fields of its body that say so.
+#[derive(Deserialize)]
+struct Requested {
+    model: String,
+    max_tokens: Option<u64>,
+    /// Choices to generate, on Mistral's chat completions.
+    n: Option<u64>,
+}
+
+/// Why the most a request can cost is not known.
+#[derive(Debug, PartialEq, Eq)]
+enum Unbounded {
+    /// Nothing on its route bounds what it generates.
+    Route,
+    /// Its body names no model or no `max_tokens`.
+    Request,
+}
+
+/// The model a request names, and the most prompt tokens and generated
+/// tokens it can use, on a route of `provider`, from its `body`. The prompt
+/// is at most a token per byte of the body, since a token stands for at
+/// least a byte of text, plus [`ADDED_PROMPT_TOKENS`]. Generation is
+/// bounded only where the API stops at `max_tokens`: Messages, and
+/// Mistral's chat completions for each of `n` choices. The Responses route
+/// has no such bound: the Codex backend was seen generating 203 tokens of a
+/// `max_output_tokens` of 16.
+fn bound(provider: Option<Provider>, body: Option<&[u8]>) -> Result<(String, u64, u64), Unbounded> {
+    let has_choices = match provider {
+        Some(Provider::Anthropic) => false,
+        Some(Provider::Mistral) => true,
+        Some(Provider::Codex) | None => return Err(Unbounded::Route),
+    };
+    let body = body.ok_or(Unbounded::Request)?;
+    // A field given twice is refused here, whichever upstream would take.
+    let requested: Requested = serde_json::from_slice(body).map_err(|_| Unbounded::Request)?;
+    let max_tokens = requested.max_tokens.ok_or(Unbounded::Request)?;
+    let choices = if has_choices {
+        requested.n.unwrap_or(1)
+    } else {
+        1
+    };
+    let input = u64::try_from(body.len())
+        .unwrap_or(u64::MAX)
+        .saturating_add(ADDED_PROMPT_TOKENS);
+    Ok((requested.model, input, max_tokens.saturating_mul(choices)))
+}
+
+/// Reserve the most an injected request of a run with a spend cap can cost,
+/// on `cluster` with `body`, or the refusal to answer it with instead of
+/// sending it upstream.
+fn reserve_spend(
+    admission: &mut Admission,
+    cluster: &str,
+    body: Option<&[u8]>,
+) -> Result<(), FilterAction> {
+    let (model, input, output) = match bound(Provider::for_cluster(Some(cluster)), body) {
+        Ok(bound) => bound,
+        Err(Unbounded::Route) => {
+            return Err(reject(
+                403,
+                "a run with a spend cap may not use this route: nothing bounds its output\n",
+            ));
+        }
+        Err(Unbounded::Request) => {
+            return Err(reject(
+                400,
+                "a run with a spend cap must name a model and set max_tokens\n",
+            ));
+        }
+    };
+    admission
+        .reserve(&model, input, output)
+        .map_err(|refusal| match refusal {
+            SpendRefusal::Unpriced => reject(
+                403,
+                "a run with a spend cap may not use a model without a list price\n",
+            ),
+            SpendRefusal::OverCap => {
+                reject(429, "the run's spend cap does not cover this request\n")
+            }
+        })
 }
 
 /// The usage `token_count` recorded for this response, if it did.
@@ -973,6 +1079,15 @@ impl HttpFilter for RunTokenFilter {
                     Ok(admitted) => admitted,
                     Err(refusal) => return Ok(refusal),
                 };
+                if let Caller::Run(admission) = &mut caller
+                    && admission.is_spend_capped()
+                    && !usage_free
+                    && let Err(refusal) =
+                        reserve_spend(admission, cluster, ctx.buffered_request_body.as_deref())
+                {
+                    info!(run = %subject, cluster, "request refused under the run's spend cap");
+                    return Ok(refusal);
+                }
                 let identity = AuthenticatedIdentity::new(
                     subject,
                     iter::empty(),
@@ -1082,6 +1197,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_request_is_bounded_only_where_its_output_is() {
+        const MESSAGE: &str = r#"{"model": "m", "max_tokens": 64, "messages": []}"#;
+        const CHAT: &str = r#"{"model": "m", "max_tokens": 64, "n": 3, "messages": []}"#;
+        let prompt = |body: &str| body.len() as u64 + ADDED_PROMPT_TOKENS;
+        let (anthropic, mistral) = (Some(Provider::Anthropic), Some(Provider::Mistral));
+        // (provider, body, bound)
+        let cases = [
+            (
+                anthropic,
+                Some(MESSAGE),
+                Ok(("m".into(), prompt(MESSAGE), 64)),
+            ),
+            // Messages has no `n`: one choice, whatever the body says.
+            (anthropic, Some(CHAT), Ok(("m".into(), prompt(CHAT), 64))),
+            (
+                mistral,
+                Some(MESSAGE),
+                Ok(("m".into(), prompt(MESSAGE), 64)),
+            ),
+            (mistral, Some(CHAT), Ok(("m".into(), prompt(CHAT), 192))),
+            (Some(Provider::Codex), Some(MESSAGE), Err(Unbounded::Route)),
+            (None, Some(MESSAGE), Err(Unbounded::Route)),
+            (anthropic, None, Err(Unbounded::Request)),
+            (anthropic, Some("not json"), Err(Unbounded::Request)),
+            (
+                anthropic,
+                Some(r#"{"model": "m"}"#),
+                Err(Unbounded::Request),
+            ),
+            (
+                anthropic,
+                Some(r#"{"model": "m", "max_tokens": null}"#),
+                Err(Unbounded::Request),
+            ),
+            (
+                anthropic,
+                Some(r#"{"max_tokens": 64}"#),
+                Err(Unbounded::Request),
+            ),
+            (
+                anthropic,
+                Some(r#"{"model": "m", "max_tokens": 1, "max_tokens": 9999}"#),
+                Err(Unbounded::Request),
+            ),
+        ];
+        for (provider, body, expected) in cases {
+            let got = bound(provider, body.map(str::as_bytes));
+            assert_eq!(got, expected, "{provider:?} {body:?}");
+        }
+    }
+
+    #[test]
     fn every_route_needs_a_credential_mode_spelled_out() {
         let cases = [
             ("credentials: {a: injected, b: pass-through}", true),
@@ -1156,6 +1323,26 @@ mod tests {
             (
                 "no concurrency",
                 Some(r#"{"workflows": ["w"], "owner_ids": [7], "concurrency": 0}"#),
+                Err(()),
+            ),
+            (
+                "a spend cap",
+                Some(r#"{"workflows": ["w"], "owner_ids": [7], "spend_cap_usd": 2.5}"#),
+                Ok(true),
+            ),
+            (
+                "no spend",
+                Some(r#"{"workflows": ["w"], "owner_ids": [7], "spend_cap_usd": 0}"#),
+                Err(()),
+            ),
+            (
+                "a spend cap that rounds to nothing",
+                Some(r#"{"workflows": ["w"], "owner_ids": [7], "spend_cap_usd": 0.0000004}"#),
+                Err(()),
+            ),
+            (
+                "a spend cap a few zeros too large",
+                Some(r#"{"workflows": ["w"], "owner_ids": [7], "spend_cap_usd": 25000}"#),
                 Err(()),
             ),
             // Registration without proof, beside a proving policy or alone.
@@ -1341,8 +1528,13 @@ mod tests {
             Limits {
                 ttl: Duration::from_secs(DEFAULT_MAX_SECS),
                 concurrency: DEFAULT_CONCURRENCY,
+                spend_cap: None,
             }
         );
+        let registrar = Registrar::load(&dir.path().join("a spend cap"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(registrar.limits.spend_cap, Some(2_500_000));
         // (policy, verifies OIDC tokens, quota of registrations without proof)
         let hour = |max| Quota {
             max,

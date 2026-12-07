@@ -2,7 +2,7 @@
 //! injected requests would have cost at API rates. The table is pinned here
 //! and never fetched: a figure the board budgets against must not change
 //! because a pricing page did. Update it, and `PRICES`, by hand.
-use crate::runs::Usage;
+use crate::runs::{Tokens, Usage};
 
 /// The date the table was taken from the providers' pricing pages: Claude's
 /// API pricing, OpenAI's API pricing (Standard tier, no data residency) and
@@ -153,10 +153,26 @@ pub(crate) fn cost(usage: &Usage) -> Option<u64> {
     Some(micros.round() as u64)
 }
 
+/// The most a request for `model` can cost, by [`cost`], if its prompt is at
+/// most `input` tokens and it generates at most `output`: every prompt token
+/// as a cache write, the dearest class of input, and at the long-prompt
+/// rates if `input` is over their threshold. None if `model` is unpriced.
+pub(crate) fn most(model: &str, input: u64, output: u64) -> Option<u64> {
+    cost(&Usage {
+        tokens: Tokens {
+            input,
+            output,
+            total: input.saturating_add(output),
+            ..Tokens::default()
+        },
+        model: Some(model.to_owned()),
+        cache_write: input,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runs::Tokens;
 
     fn usage(model: &str, input: u64, cache_read: u64, cache_write: u64, output: u64) -> Usage {
         Usage {
@@ -253,5 +269,38 @@ mod tests {
         unnamed.model = None;
         assert_eq!(cost(&unnamed), None);
         assert_eq!(cost(&usage("gpt-6.1-sol", 0, 0, 0, 0)), Some(0));
+    }
+
+    #[test]
+    fn the_most_a_request_costs_bounds_what_it_can_be_charged() {
+        // (model, prompt bound, output bound, most)
+        let cases = [
+            // Writes at 1.25 times input: 1000 * 5 + 100 * 20.
+            ("claude-opus-5-5", 1000, 100, Some(7000)),
+            // Writes at their own rate on the Responses API.
+            ("gpt-6.1-sol", 1000, 10, Some(2600)),
+            // Over 272K the long rates: 300K * 5 + 1000 * 15.
+            ("gpt-6.1-sol", 300_000, 1000, Some(1_515_000)),
+            ("zai-glm-5-3", 1000, 1000, Some(5800)),
+            ("claude-haiku-4-5-20251001", 1000, 0, Some(1250)),
+            ("claude-test", 1, 1, None),
+        ];
+        for (model, input, output, most_cost) in cases {
+            assert_eq!(most(model, input, output), most_cost, "{model}");
+        }
+        // Whatever classes the prompt actually falls into, within the bound.
+        for actual in [
+            usage("claude-opus-5-5", 1000, 0, 0, 100),
+            usage("claude-opus-5-5", 200, 800, 200, 100),
+            usage("claude-opus-5-5", 10, 0, 0, 0),
+            usage("gpt-6.1-sol", 272_000, 28_000, 272_000, 1000),
+        ] {
+            let bound = actual.tokens.input + actual.tokens.cache_read;
+            let model = actual.model.as_deref().unwrap();
+            assert!(
+                cost(&actual) <= most(model, bound, actual.tokens.output),
+                "{actual:?}"
+            );
+        }
     }
 }

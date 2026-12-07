@@ -23,6 +23,10 @@ repository_ids: [0]
 # max_secs: 21600
 # Requests of one run in flight at once.
 # concurrency: 4
+# What each run may spend at list price, in USD, up to 10000; off unless
+# present. Under it a request must set max_tokens, name a priced model and
+# not be on the Responses route (see README.md).
+# spend_cap_usd: USD   # a number, such as 2.5; the deployment's own choice
 # Whose budget grant (budget.yaml, see INTERNALS.md) the runs `workflows`
 # admits count against: public or private. Like `events`, it is this
 # entry's only; the two entries below each have their own.

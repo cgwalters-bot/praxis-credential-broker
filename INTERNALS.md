@@ -843,7 +843,9 @@ and of `unmetered` ones (successful responses whose usage never arrived,
 as when the client left mid-stream; the cap keeps their reservation),
    `tokens` (`input` uncached, `cache_read`, `output`, `reasoning` within
    output, and `total`, before any cap weighting), and `models`, the same
-`tokens` by the model upstream named.
+`tokens` by the model upstream named. A run registered under a policy with
+`spend_cap_usd` also has `spend`, its spend cap and what is spent, reserved
+and remaining of it (see the README's injected-credentials section).
 
 ## Metering and caps
 
@@ -1095,6 +1097,13 @@ response and caps injected use with praxis-ai's own filters:
   `praxis.yaml`; it is a fixed weight, not provider-utilization tracking.
   A run can overshoot its cap by the
   output of its requests in flight.
+- **Per-run spend caps.** Off unless the registration policy has
+  `spend_cap_usd`. Then `run_token` itself, not `token_rate_limit`, reserves
+  each request's priced worst case before it goes upstream. It does so
+  under the registry's lock, so concurrent requests cannot together exceed
+  the cap, and settles the reservation with the usage `token_count`
+  recorded. The README gives the bound, the refusals and what the bound
+  leaves out.
 - **Windows.** Another `token_rate_limit` caps all injected Mistral use at
   100M tokens in a sliding 5-hour window, because Mistral publishes no limit of
   its own and bills what it serves. One run can use it up and lock out the

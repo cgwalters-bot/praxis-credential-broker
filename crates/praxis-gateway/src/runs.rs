@@ -3,10 +3,12 @@
 //!
 //! A run's token cap is not enforced here: `run_token` publishes each
 //! request's run as its authenticated identity, and a `token_rate_limit`
-//! rule keyed on it caps the run. This module only records what each run
-//! used, for the job to read back.
-use crate::budget::Consumer;
-use serde::Serialize;
+//! rule keyed on it caps the run. This module records what each run used,
+//! for the job to read back, and enforces a run's spend cap, if it has one:
+//! each request reserves the most it can cost before it goes upstream, and
+//! its response settles the reservation to what it cost.
+use crate::{budget::Consumer, prices};
+use serde::{Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -69,6 +71,72 @@ pub struct Usage {
 pub struct Limits {
     pub ttl: Duration,
     pub concurrency: usize,
+    /// What the run may spend at list price, in millionths of a USD.
+    pub spend_cap: Option<u64>,
+}
+
+/// Millionths of a USD, written in USD as `/usage` writes its spend.
+fn usd<S: Serializer>(micros: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_f64(*micros as f64 / 1e6)
+}
+
+/// A run's spend cap and what it has used of it, at list price as `/usage`
+/// prices spend ([`crate::prices`]), in USD in a record and in millionths of
+/// one here. `remaining` is the cap less what is spent and reserved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Spend {
+    pub currency: &'static str,
+    pub basis: &'static str,
+    /// The date of the price table.
+    pub prices: &'static str,
+    #[serde(serialize_with = "usd")]
+    pub cap: u64,
+    /// What the responses settled so far cost.
+    #[serde(serialize_with = "usd")]
+    pub spent: u64,
+    /// The most that requests in flight can cost, and what is kept for
+    /// good of each whose cost never became known: a response that failed,
+    /// ended before its usage or named a model without a price.
+    #[serde(serialize_with = "usd")]
+    pub reserved: u64,
+    #[serde(serialize_with = "usd")]
+    pub remaining: u64,
+    /// When the record was read, as the figures stood then.
+    pub read_at_unix: u64,
+}
+
+impl Spend {
+    fn new(cap: u64) -> Self {
+        Self {
+            currency: "USD",
+            basis: "list",
+            prices: prices::PRICES,
+            cap,
+            spent: 0,
+            reserved: 0,
+            remaining: cap,
+            read_at_unix: 0,
+        }
+    }
+
+    /// Reserve `most` if it is within what remains.
+    fn reserve(&mut self, most: u64) -> bool {
+        let fits = most <= self.remaining;
+        if fits {
+            self.reserved += most;
+            self.remaining -= most;
+        }
+        fits
+    }
+
+    /// Release `reserved` and charge what it turned out to cost instead.
+    fn settle(&mut self, reserved: u64, cost: u64) {
+        self.reserved = self.reserved.saturating_sub(reserved);
+        self.spent = self.spent.saturating_add(cost);
+        self.remaining = self
+            .cap
+            .saturating_sub(self.spent.saturating_add(self.reserved));
+    }
 }
 
 /// A GitHub Actions job in a run attempt, as its verified OIDC token names
@@ -225,6 +293,15 @@ pub enum Refusal {
     Busy,
 }
 
+/// Why a run with a spend cap may not send a request.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SpendRefusal {
+    /// The price table has no price for the model it names.
+    Unpriced,
+    /// The most it can cost is more than remains.
+    OverCap,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum RegisterError {
     AlreadyRegistered,
@@ -281,9 +358,21 @@ pub struct RunRecord {
     pub tokens: Tokens,
     /// `tokens`, by the model upstream says served each response.
     pub models: BTreeMap<String, Tokens>,
+    /// Only for a run registered with a spend cap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spend: Option<Spend>,
 }
 
 impl RunRecord {
+    /// The record as it stands now, to hand out or log.
+    fn read(&self) -> Self {
+        let mut record = self.clone();
+        if let Some(spend) = &mut record.spend {
+            spend.read_at_unix = unix_now();
+        }
+        record
+    }
+
     fn add(&mut self, usage: Usage) {
         self.requests += 1;
         self.tokens.add(&usage.tokens);
@@ -348,7 +437,7 @@ pub fn unix_now() -> u64 {
 }
 
 fn log_record(record: &RunRecord) {
-    match serde_json::to_string(record) {
+    match serde_json::to_string(&record.read()) {
         Ok(json) => info!(record = %json, "run usage"),
         Err(_) => info!(run = ?record.proof, "run usage unavailable"),
     }
@@ -392,7 +481,7 @@ impl Runs {
                 return Err(RegisterError::AlreadyRegistered);
             }
             let old = std::mem::replace(&mut run.token_hash, hash);
-            let record = run.record.clone();
+            let record = run.record.read();
             state.tokens.remove(&old);
             state.tokens.insert(hash, key);
             info!(run_id = identity.run_id, "run token replaced");
@@ -501,7 +590,7 @@ impl Runs {
     }
 
     pub fn record(&self, key: &RunKey, now: Instant) -> Option<RunRecord> {
-        self.state(now).runs.get(key).map(|run| run.record.clone())
+        self.state(now).runs.get(key).map(|run| run.record.read())
     }
 
     /// End a run: it admits no more requests and its record is final, apart
@@ -514,7 +603,7 @@ impl Runs {
             run.record.finished_at_unix = Some(unix_now());
             log_record(&run.record);
         }
-        Some(run.record.clone())
+        Some(run.record.read())
     }
 
     /// Admit a request of an active run within its concurrency.
@@ -532,18 +621,39 @@ impl Runs {
             runs: Arc::clone(self),
             key: key.clone(),
             consumer: run.consumer,
+            spend_capped: run.record.spend.is_some(),
+            reserved: 0,
             success: false,
             usage_free: false,
             settled: false,
         })
     }
 
-    fn settle(&self, key: &RunKey, outcome: Outcome) {
+    /// Reserve `most` of the run's spend cap, if it has one and that fits.
+    fn reserve(&self, key: &RunKey, most: u64) -> bool {
+        let mut state = lock(&self.state);
+        state.runs.get_mut(key).is_some_and(|run| {
+            run.record
+                .spend
+                .as_mut()
+                .is_none_or(|spend| spend.reserve(most))
+        })
+    }
+
+    /// End a request that reserved `reserved` of its run's spend cap.
+    fn settle(&self, key: &RunKey, outcome: Outcome, reserved: u64) {
         let mut state = lock(&self.state);
         let Some(run) = state.runs.get_mut(key) else {
             return;
         };
         run.in_flight = run.in_flight.saturating_sub(1);
+        // Only a response whose cost is known gives back its reservation.
+        if let Outcome::Metered(usage) = &outcome
+            && let Some(spend) = &mut run.record.spend
+            && let Some(cost) = prices::cost(usage)
+        {
+            spend.settle(reserved, cost);
+        }
         match outcome {
             Outcome::Metered(usage) => run.record.add(usage),
             Outcome::Unmetered => run.record.unmetered += 1,
@@ -591,6 +701,7 @@ impl State {
             unmetered: 0,
             tokens: Tokens::default(),
             models: BTreeMap::new(),
+            spend: limits.spend_cap.map(Spend::new),
         };
         self.tokens.insert(token_hash, key.clone());
         self.runs.insert(
@@ -606,7 +717,7 @@ impl State {
                 in_flight: 0,
             },
         );
-        record
+        record.read()
     }
 
     /// Expire runs past their deadline and forget old ones.
@@ -636,6 +747,13 @@ pub struct Admission {
     key: RunKey,
     /// Whose budget the run's use counts against.
     pub consumer: Consumer,
+    /// The run has a spend cap, so the request must [`reserve`] before it
+    /// goes upstream.
+    ///
+    /// [`reserve`]: Admission::reserve
+    spend_capped: bool,
+    /// What it reserved of the run's spend cap.
+    reserved: u64,
     /// Upstream answered with a success status.
     pub success: bool,
     /// The request uses no tokens, like counting them, whatever upstream
@@ -650,6 +768,22 @@ impl Admission {
         self.key.is_unproven()
     }
 
+    pub fn is_spend_capped(&self) -> bool {
+        self.spend_capped
+    }
+
+    /// Reserve the most the request can cost, for `model` with a prompt of
+    /// at most `input` tokens and at most `output` generated, of what
+    /// remains of the run's spend cap. Refused, it must not go upstream.
+    pub fn reserve(&mut self, model: &str, input: u64, output: u64) -> Result<(), SpendRefusal> {
+        let most = prices::most(model, input, output).ok_or(SpendRefusal::Unpriced)?;
+        if !self.runs.reserve(&self.key, most) {
+            return Err(SpendRefusal::OverCap);
+        }
+        self.reserved = most;
+        Ok(())
+    }
+
     /// Record what upstream reported for the response.
     pub fn settle(mut self, reported: Option<Usage>) {
         self.settled = true;
@@ -662,7 +796,7 @@ impl Admission {
             }
             None => Outcome::Failed,
         };
-        self.runs.settle(&self.key, outcome);
+        self.runs.settle(&self.key, outcome, self.reserved);
     }
 }
 
@@ -677,7 +811,7 @@ impl Drop for Admission {
         } else {
             Outcome::Failed
         };
-        self.runs.settle(&self.key, outcome);
+        self.runs.settle(&self.key, outcome, self.reserved);
     }
 }
 
@@ -692,6 +826,7 @@ mod tests {
         Limits {
             ttl: Duration::from_secs(600),
             concurrency: 2,
+            spend_cap: None,
         }
     }
 
@@ -894,6 +1029,199 @@ mod tests {
             (0, 2, 0)
         );
         assert_eq!(lock(&runs.state).runs[&key].in_flight, 0);
+    }
+
+    /// How a request with a spend cap ends.
+    #[derive(Clone, Copy, Debug)]
+    enum Ending {
+        /// With usage of a priced model: 500 prompt tokens and 20 output
+        /// of claude-haiku-4-5 cost 500 * $1 + 20 * $5 per million.
+        Priced,
+        /// With usage, but of a model the table has no price for.
+        UnpricedUsage,
+        /// Upstream answered with an error and no usage.
+        Failed,
+        /// The response started, but ended before its usage.
+        Dropped,
+    }
+
+    const PRICED: u64 = 600;
+    const CAPPED_MODEL: &str = "claude-haiku-4-5";
+    /// The most a request of at most 800 prompt tokens and 40 output costs:
+    /// every prompt token as a cache write, 800 * $1.25 + 40 * $5.
+    const MOST: u64 = 1200;
+
+    #[test]
+    fn a_spend_cap_reserves_each_requests_most_and_settles_it_to_its_cost() {
+        use Ending::*;
+        use SpendRefusal::*;
+        // (case, cap, the requests in flight at once with the model each
+        // names and how it ends, whether each was admitted, then what is
+        // spent and reserved once all have ended)
+        let cases = [
+            (
+                "under the cap",
+                MOST * 2,
+                vec![(CAPPED_MODEL, Priced)],
+                vec![Ok(())],
+                PRICED,
+                0,
+            ),
+            (
+                "exactly the cap",
+                MOST,
+                vec![(CAPPED_MODEL, Priced)],
+                vec![Ok(())],
+                PRICED,
+                0,
+            ),
+            (
+                "one unit short",
+                MOST - 1,
+                vec![(CAPPED_MODEL, Priced)],
+                vec![Err(OverCap)],
+                0,
+                0,
+            ),
+            (
+                "concurrent reservations",
+                MOST * 3 - 1,
+                vec![(CAPPED_MODEL, Priced); 3],
+                vec![Ok(()), Ok(()), Err(OverCap)],
+                PRICED * 2,
+                0,
+            ),
+            (
+                "an unpriced model",
+                MOST * 2,
+                vec![("claude-test", Priced)],
+                vec![Err(Unpriced)],
+                0,
+                0,
+            ),
+            (
+                "a failed upstream call",
+                MOST * 2,
+                vec![(CAPPED_MODEL, Failed)],
+                vec![Ok(())],
+                0,
+                MOST,
+            ),
+            (
+                "a response cut short",
+                MOST * 2,
+                vec![(CAPPED_MODEL, Dropped)],
+                vec![Ok(())],
+                0,
+                MOST,
+            ),
+            (
+                "usage of an unpriced model",
+                MOST * 2,
+                vec![(CAPPED_MODEL, UnpricedUsage)],
+                vec![Ok(())],
+                0,
+                MOST,
+            ),
+        ];
+        for (case, cap, requests, admitted, spent, reserved) in cases {
+            let runs = Arc::new(Runs::default());
+            let now = Instant::now();
+            let limits = Limits {
+                concurrency: requests.len(),
+                spend_cap: Some(cap),
+                ..limits()
+            };
+            let (token, _) = runs.register(identity(1), limits, now).unwrap();
+            let key = runs.authenticate(&token, now).unwrap();
+            let mut in_flight = Vec::new();
+            let mut results = Vec::new();
+            for (model, ending) in requests {
+                let mut admission = runs.admit(&key, now).unwrap();
+                assert!(admission.is_spend_capped(), "{case}");
+                let result = admission.reserve(model, 800, 40);
+                if result.is_ok() {
+                    in_flight.push((admission, ending));
+                }
+                results.push(result);
+            }
+            assert_eq!(results, admitted, "{case}");
+            let held = runs.record(&key, now).unwrap().spend.unwrap();
+            assert_eq!(held.reserved, MOST * in_flight.len() as u64, "{case}");
+            for (mut admission, ending) in in_flight {
+                let usage = |model: &str| Usage {
+                    tokens: Tokens {
+                        input: 500,
+                        output: 20,
+                        total: 520,
+                        ..Tokens::default()
+                    },
+                    model: Some(model.to_owned()),
+                    cache_write: 0,
+                };
+                admission.success = !matches!(ending, Failed);
+                match ending {
+                    Priced => admission.settle(Some(usage(CAPPED_MODEL))),
+                    UnpricedUsage => admission.settle(Some(usage("claude-test"))),
+                    Failed => admission.settle(None),
+                    Dropped => drop(admission),
+                }
+            }
+            let record = runs.record(&key, now).unwrap();
+            let spend = record.spend.unwrap();
+            assert_eq!(
+                (spend.cap, spend.spent, spend.reserved, spend.remaining),
+                (cap, spent, reserved, cap - spent - reserved),
+                "{case}"
+            );
+            assert_eq!(lock(&runs.state).runs[&key].in_flight, 0, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_spend_cap_is_the_runs_own_and_shows_in_its_record() {
+        let runs = Arc::new(Runs::default());
+        let now = Instant::now();
+        // Without one the record is as it was, and nothing is reserved.
+        let (_, uncapped) = register(&runs, 1, now);
+        let admission = runs.admit(&uncapped, now).unwrap();
+        assert!(!admission.is_spend_capped());
+        admission.settle(used(5, Some(CAPPED_MODEL)));
+        let record = runs.record(&uncapped, now).unwrap();
+        assert_eq!(record.spend, None);
+        let json = serde_json::to_value(&record).unwrap();
+        assert!(json.get("spend").is_none());
+
+        let capped = Limits {
+            spend_cap: Some(2_500_000),
+            ..limits()
+        };
+        let (_, record) = runs.register(identity(2), capped, now).unwrap();
+        let json = serde_json::to_value(&record).unwrap();
+        let read_at = json["spend"]["read_at_unix"].as_u64().unwrap();
+        assert!(read_at >= record.registered_at_unix);
+        assert_eq!(
+            json["spend"],
+            json!({
+                "currency": "USD",
+                "basis": "list",
+                "prices": prices::PRICES,
+                "cap": 2.5,
+                "spent": 0.0,
+                "reserved": 0.0,
+                "remaining": 2.5,
+                "read_at_unix": read_at,
+            })
+        );
+        // A retry with the same OIDC token keeps the run's cap and use.
+        let key = runs
+            .authenticate(&runs.register(identity(2), limits(), now).unwrap().0, now)
+            .unwrap();
+        let mut admission = runs.admit(&key, now).unwrap();
+        admission.reserve(CAPPED_MODEL, 800, 40).unwrap();
+        let (_, record) = runs.register(identity(2), capped, now).unwrap();
+        assert_eq!(record.spend.unwrap().reserved, MOST);
+        drop(admission);
     }
 
     #[test]
