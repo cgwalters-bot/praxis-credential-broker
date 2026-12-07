@@ -9,6 +9,7 @@ use crate::{
         CALLED, CALLED_SHA, CALLER, OWNER_ID, REPOSITORY_ID, TEST_JWKS, WORKFLOW, called_at, jwt,
         with,
     },
+    prices,
     runs::RECORD_SCHEMA,
 };
 use axum::{
@@ -795,6 +796,8 @@ async fn streamed_responses_and_messages_are_metered_and_capped_per_run() {
         (&usage["state"], &usage["requests"], &usage["unmetered"]),
         (&json!("active"), &json!(2), &json!(0))
     );
+    // No spend cap unless the policy sets one.
+    assert!(usage.get("spend").is_none());
     // Responses: 70 in (30 cached), 30 out (5 reasoning). Messages: 40 in
     // plus 20 cache reads, 30 out.
     assert_eq!(
@@ -850,6 +853,79 @@ async fn streamed_responses_and_messages_are_metered_and_capped_per_run() {
     assert_eq!(status, StatusCode::OK);
     let (status, _) = h.injected(Some(&token)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spend_cap_refuses_before_upstream_what_it_cannot_cover() {
+    // The most a chat completion can cost, and what one costs: 24 prompt
+    // tokens and 20 output at $1.4 and $4.4 per million.
+    let body = chat_request(false).to_string();
+    let prompt = body.len() as u64 + crate::filter::ADDED_PROMPT_TOKENS;
+    let most = prices::most(CHAT_MODEL, prompt, 20).unwrap();
+    const COST: u64 = 122;
+    // Two fit, and then the third is one unit short.
+    let cap = most + 2 * COST - 1;
+    let usd = |micros: u64| json!(micros as f64 / 1e6);
+    let mut policy = proving_policy();
+    policy["spend_cap_usd"] = usd(cap);
+    let h = Harness::start_with(Some(policy), |_| {}).await;
+    let token = h.run(1).await;
+    let spend = h.usage(&token).await["spend"].clone();
+    assert_eq!(
+        (&spend["cap"], &spend["spent"], &spend["remaining"]),
+        (&usd(cap), &usd(0), &usd(cap))
+    );
+    assert_eq!(spend["prices"], prices::PRICES);
+    assert!(spend["read_at_unix"].as_u64().unwrap() > 0);
+
+    for _ in 0..2 {
+        let (status, body) = h.chat(Some(&token), false).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let calls = h.upstream.calls();
+    // (request, status)
+    let refused = [
+        (
+            h.chat(Some(&token), false).await,
+            StatusCode::TOO_MANY_REQUESTS,
+        ),
+        // Nothing bounds what a Responses request generates.
+        (
+            h.respond(Some(&token), "", false).await,
+            StatusCode::FORBIDDEN,
+        ),
+        // Not in the price table.
+        (h.injected(Some(&token)).await, StatusCode::FORBIDDEN),
+    ];
+    for ((status, body), expected) in refused {
+        assert_eq!(status, expected, "{body}");
+    }
+    assert_eq!(
+        h.upstream.calls(),
+        calls,
+        "refused requests reached upstream"
+    );
+    // Counting tokens costs nothing, so it needs no reservation.
+    let count = h
+        .call(
+            Method::POST,
+            "/anthropic/v1/messages/count_tokens",
+            &[("authorization", PLACEHOLDER), ("x-run-token", &token)],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(count.status(), StatusCode::OK);
+
+    let usage = h.usage(&token).await;
+    assert_eq!(usage["requests"], 2);
+    assert_eq!(
+        (
+            &usage["spend"]["spent"],
+            &usage["spend"]["reserved"],
+            &usage["spend"]["remaining"]
+        ),
+        (&usd(2 * COST), &usd(0), &usd(most - 1))
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

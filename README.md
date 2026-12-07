@@ -167,7 +167,29 @@ claude
 
 A request with the placeholder but without a valid run token is refused with
 401. Each run is capped (20M tokens per API by default), and a request over
-its run's cap gets 429. Injecting a subscription token at a gateway is
+its run's cap gets 429.
+
+A run can also have a spend cap, off by default: `spend_cap_usd` in the
+registration policy gives every run it registers that many USD at list
+price, by the same price table as `/usage`. `GET /v1/runs/self` then has
+`spend`: `cap`, `spent`, `reserved` and `remaining` in USD, `prices` (the
+table's date) and `read_at_unix`. Before a request goes upstream the gateway
+reserves the most it can cost: a prompt token per byte of the body plus
+1024, all at the cache-write rate, and the body's `max_tokens` (times `n`
+on Mistral) at the output rate. If that is more than `remaining`, the
+request gets 429 and nothing goes upstream. A response with usage settles
+the reservation to what it cost. A failed response, one cut short or one
+naming an unpriced model keeps the whole reservation in `reserved` for good.
+Under a spend cap a request without `max_tokens` gets 400, and one for a
+model the table does not price gets 403. So does any request on the
+Responses route, because nothing bounds what it generates: the Codex backend
+has generated more than a request's `max_output_tokens`. The prompt bound
+leaves out content that the provider fetches or expands, such as a URL or
+file id, a server-side tool's results or an image. A request that uses one
+can spend past the cap. Like `/usage`, the cap prices Anthropic cache writes
+at the 5-minute rate, so writes with the 1-hour TTL cost more than it counts.
+
+Injecting a subscription token at a gateway is
 undocumented by Anthropic; read the risks in
 [INTERNALS.md](INTERNALS.md#risks) first.
 
